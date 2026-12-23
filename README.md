@@ -38,7 +38,7 @@ func main() {
 
 ## Backend contract declaration
 
-Declare `spec.contracts.backend: ["inari.plugin.v1"]` in `extension.yaml`. Registration validates this declaration, while the handshake remains a runtime safety net. Legacy manifests are accepted with warnings during the documented optional phase and become required after the published deprecation window. See `docs/authoring-guide.md` for skew policy and `testkit.RequireBackendContract` for consumer assertions.
+Declare `spec.contracts.backend: ["inari.plugin.v1"]` in `extension.yaml`. Registration requires and validates this declaration before identity or registry side effects; missing backend metadata returns `contract_required`, while empty or malformed declarations remain distinct. The handshake remains an independent runtime safety net. See `docs/authoring-guide.md` for skew policy and `testkit.RequireBackendContract` for runtime assertions that never infer declarations from runtime state.
 
 ## Testing with the testkit
 
@@ -102,7 +102,7 @@ To prove a clean public consumer, set exact public versions and run:
 INARI_API_VERSION=vX.Y.Z INARI_PLUGIN_SDK_VERSION=vX.Y.Z ./scripts/verify-public-consumer.sh
 ```
 
-The script creates a temporary module with no `replace`, workspace, vendor, or relative checkout dependency, then exercises tenant invocation and re-auth through the public APIs.
+The script creates a temporary module with no `replace`, workspace, vendor, or relative checkout dependency, then exercises tenant invocation and re-auth through the public APIs. Run this final proof only after both exact public tags resolve; development branches or local `replace` directives are not substitutes.
 
 ## Lifecycle
 

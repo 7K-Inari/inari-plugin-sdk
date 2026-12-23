@@ -134,7 +134,7 @@ spec:
 
 The declaration is validated at registration before identity or registry side effects. A server accepting multiple major versions admits a manifest when at least one declared contract intersects its supported set, but the handshake still checks the actual `PluginInfo.api_version`; declaration never selects or downgrades the runtime contract.
 
-During the initial optional deprecation phase, old manifests without contracts produce warnings and remain usable. After the published minimum 90-day/two-stable-release window, declarations become required and missing metadata returns 422 `contract_required`. Within v1, protobuf evolution is additive and buf breaking checks remain mandatory. A future v2 uses an explicit v1+v2 overlap window; this SDK currently serves only v1.
+Declarations are required immediately: missing backend metadata returns 422 `contract_required`, while empty or malformed declarations return `contract_malformed` rather than being accepted through a legacy path. `ParseBackendDeclaration` uses the released structural decoder and presence-first validator in authoring tests. Within v1, protobuf evolution is additive and buf breaking checks remain mandatory. A future v2 uses an explicit v1+v2 overlap window; this SDK currently serves only v1.
 
 Use `pluginsdk.ParseBackendDeclaration` in authoring tests and `pluginsdk.SupportedBackendContracts()` when checking SDK support. Neither helper infers a declaration from runtime state.
 
