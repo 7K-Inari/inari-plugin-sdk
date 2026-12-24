@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/7K-Inari/inari-plugin-sdk/compare/v1.2.0...v1.2.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** require backend declarations with inari-api v0.9.0 ([#62](https://github.com/7K-Inari/inari-plugin-sdk/issues/62)) ([d8c32fa](https://github.com/7K-Inari/inari-plugin-sdk/commit/d8c32fa010ee1655f5c2462b84b9ef10a58910e9))
+
 ## [1.4.0-ffb897b](https://github.com/7K-Inari/inari-plugin-sdk/compare/v1.3.0-ffb897b...v1.4.0-ffb897b) (2026-11-29)
 
 
