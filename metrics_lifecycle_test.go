@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,8 @@ import (
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	colmetricpb "go.opentelemetry.io/proto/slim/otlp/collector/metrics/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func invokeWithMetricsDeadline(t *testing.T, m *Metrics) {
@@ -105,6 +108,8 @@ func TestMetricsNoOpDefault(t *testing.T) {
 }
 
 func TestMetricsPrometheusLifecycle(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "raw.tenant.id=raw-tenant-canary")
+	t.Setenv("OTEL_SERVICE_NAME", "raw-service-name-canary")
 	cfg := testMetricsConfig()
 	cfg.PrometheusAddr = "127.0.0.1:0"
 	m, err := NewMetrics(cfg)
@@ -165,6 +170,9 @@ func TestMetricsPrometheusLifecycle(t *testing.T) {
 		for _, label := range family.m.Label {
 			labels[label.GetName()] = label.GetValue()
 		}
+		if len(labels) != len(wantLabels) {
+			t.Errorf("%s labels = %v, want exactly %v", family.name, labels, wantLabels)
+		}
 		for key, want := range wantLabels {
 			if got := labels[key]; got != want {
 				t.Errorf("%s label %s = %q, want %q", family.name, key, got, want)
@@ -177,6 +185,7 @@ func TestMetricsPrometheusLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /metrics: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST /metrics status = %d, want 405", resp.StatusCode)
@@ -297,6 +306,70 @@ func TestMetricsOTLPErrorsFailOpen(t *testing.T) {
 				t.Fatalf("shutdown took %s, want bounded completion", elapsed)
 			}
 		})
+	}
+}
+
+func TestMetricsOTLPResourceEnvironmentIsolation(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "raw.tenant.id=raw-tenant-canary,deployment.environment.name=production")
+	t.Setenv("OTEL_SERVICE_NAME", "raw-service-name-canary")
+	t.Setenv("OTEL_EXPORTER_OTLP_COMPRESSION", "none")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "none")
+
+	exported := make(chan []byte, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read OTLP request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case exported <- body:
+		default:
+			t.Error("unexpected duplicate OTLP export")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	cfg := testMetricsConfig()
+	cfg.OTLPEndpoint = receiver.URL
+	cfg.OTLPExportInterval = time.Hour
+	m, err := NewMetrics(cfg)
+	if err != nil {
+		t.Fatalf("NewMetrics: %v", err)
+	}
+	invokeWithMetricsDeadline(t, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown flush: %v", err)
+	}
+
+	select {
+	case body := <-exported:
+		request := &colmetricpb.ExportMetricsServiceRequest{}
+		if err := proto.Unmarshal(body, request); err != nil {
+			t.Fatalf("decode OTLP request: %v", err)
+		}
+		if len(request.ResourceMetrics) != 1 || request.ResourceMetrics[0].Resource == nil {
+			t.Fatalf("OTLP resource metrics = %+v, want one populated resource", request.ResourceMetrics)
+		}
+		got := map[string]string{}
+		for _, attr := range request.ResourceMetrics[0].Resource.Attributes {
+			got[attr.Key] = attr.GetValue().GetStringValue()
+		}
+		want := map[string]string{
+			"service.name":                "inari-ext-argocd",
+			"service.version":             "1.2.3",
+			"service.instance.id":         "extension-instance-1",
+			"deployment.environment.name": "ci",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("OTLP resource = %v, want exactly %v", got, want)
+		}
+	default:
+		t.Fatal("ephemeral OTLP receiver received no export")
 	}
 }
 

@@ -20,6 +20,8 @@ import (
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
@@ -29,6 +31,10 @@ const (
 )
 
 var extensionInvocationBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60}
+
+var metricResourceKeys = []attribute.Key{
+	"service.name", "service.version", "service.instance.id", "deployment.environment.name",
+}
 
 // MetricsConfig owns extension resource identity and optional export behavior.
 type MetricsConfig struct {
@@ -77,9 +83,7 @@ func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics,
 		registry = promclient.NewRegistry()
 		exporter, err := otelprom.New(
 			otelprom.WithRegisterer(registry),
-			otelprom.WithResourceAsConstantLabels(attribute.NewAllowKeysFilter(
-				"service.name", "service.version", "service.instance.id", "deployment.environment.name",
-			)),
+			otelprom.WithResourceAsConstantLabels(attribute.NewAllowKeysFilter(metricResourceKeys...)),
 			otelprom.WithoutScopeInfo(),
 			otelprom.WithoutTargetInfo(),
 		)
@@ -103,7 +107,9 @@ func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics,
 				if interval <= 0 {
 					interval = time.Minute
 				}
-				readers = append(readers, sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithInterval(interval)))
+				readers = append(readers, sdkmetric.NewPeriodicReader(
+					resourceFilteringExporter{Exporter: exporter}, sdkmetric.WithInterval(interval),
+				))
 			}
 		}
 	}
@@ -134,6 +140,7 @@ func newMetricsWithReaders(cfg MetricsConfig, readers []sdkmetric.Reader) (*Metr
 	}
 	opts := []sdkmetric.Option{
 		sdkmetric.WithResource(res),
+		sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter),
 		sdkmetric.WithView(sdkmetric.NewView(
 			sdkmetric.Instrument{Name: extensionInvocationDurationName},
 			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: extensionInvocationBuckets}},
@@ -164,6 +171,33 @@ func newMetricsWithReaders(cfg MetricsConfig, readers []sdkmetric.Reader) (*Metr
 		return &Metrics{}, fmt.Errorf("metrics: invocations instrument: %w", err)
 	}
 	return m, nil
+}
+
+// resourceFilteringExporter prevents OTEL_RESOURCE_ATTRIBUTES, which the OTel
+// SDK merges into every configured resource, from escaping the extension's
+// four-attribute identity contract on OTLP.
+type resourceFilteringExporter struct {
+	sdkmetric.Exporter
+}
+
+func (e resourceFilteringExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	filtered := *rm
+	filtered.Resource = filterMetricResource(rm.Resource)
+	return e.Exporter.Export(ctx, &filtered)
+}
+
+func filterMetricResource(res *resource.Resource) *resource.Resource {
+	if res == nil {
+		return resource.Empty()
+	}
+	set := res.Set()
+	attrs := make([]attribute.KeyValue, 0, len(metricResourceKeys))
+	for _, key := range metricResourceKeys {
+		if value, ok := set.Value(key); ok {
+			attrs = append(attrs, attribute.KeyValue{Key: key, Value: value})
+		}
+	}
+	return resource.NewSchemaless(attrs...)
 }
 
 func (m *Metrics) startPrometheus(addr string, registry *promclient.Registry) error {

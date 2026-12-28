@@ -63,7 +63,7 @@ Only these resource attributes are used:
 - `service.instance.id`: one deployment instance, defaulting to the hostname and then `unknown`.
 - `deployment.environment.name`: `ci`, `e2e`, `development`, `staging`, or `production`; empty defaults to `development`.
 
-An explicitly invalid environment returns a diagnostic and disables only telemetry. Arbitrary `OTEL_RESOURCE_ATTRIBUTES` are not merged. Future extension producers need catalog registration even though their invocation `extension` attribute safely becomes `other`.
+An explicitly invalid environment returns a diagnostic and disables only telemetry. Arbitrary `OTEL_RESOURCE_ATTRIBUTES` are not exported: both Prometheus and OTLP enforce the four-attribute resource allowlist even though the upstream OTel SDK merges process environment resources internally. Future extension producers need catalog registration even though their invocation `extension` attribute safely becomes `other`.
 
 ### Prometheus
 
@@ -95,7 +95,7 @@ defer func() {
 
 ## Privacy
 
-The recorder accepts no arbitrary attributes and never reads request data into labels. Do not add auth context or claims, user/principal/subject IDs, organization/tenant/team IDs or slugs, cluster/agent IDs, request/command/resource IDs, payloads or outputs, tokens/secrets/credentials, repository/application/resource names or namespaces, Lua actions/parameters, remote-entry or raw URLs/paths/queries, error messages/details, or unbounded Kubernetes names.
+The recorder accepts no arbitrary attributes and never reads request data into labels. Exemplars are explicitly disabled, overriding `OTEL_METRICS_EXEMPLAR_FILTER`, so sampled trace/span IDs cannot become request-scoped metric labels. Do not add auth context or claims, user/principal/subject IDs, organization/tenant/team IDs or slugs, cluster/agent IDs, request/command/resource IDs, payloads or outputs, tokens/secrets/credentials, repository/application/resource names or namespaces, Lua actions/parameters, remote-entry or raw URLs/paths/queries, error messages/details, or unbounded Kubernetes names.
 
 Resource instance identity is deployment metadata, not tenant identity. It must never be populated from an invocation payload or auth context.
 

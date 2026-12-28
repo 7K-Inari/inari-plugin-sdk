@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -31,6 +32,8 @@ func testMetricsConfig() MetricsConfig {
 
 func newManualMetrics(t *testing.T, cfg MetricsConfig) (*Metrics, *sdkmetric.ManualReader) {
 	t.Helper()
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
 	reader := sdkmetric.NewManualReader()
 	m, err := newMetricsWithReader(cfg, reader)
 	if err != nil {
@@ -68,8 +71,15 @@ func attributeMap(set attribute.Set) map[string]string {
 }
 
 func TestCanonicalMetricContract(t *testing.T) {
+	t.Setenv("OTEL_METRICS_EXEMPLAR_FILTER", "always_on")
 	m, reader := newManualMetrics(t, testMetricsConfig())
-	m.observeInvocation(context.Background(), "inari-ext-argocd", "argocd.sync", 25*time.Millisecond, &pluginv1.InvokeResponse{Result: []byte(`{"outcome":"applied"}`)}, nil)
+	spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4},
+		SpanID:     trace.SpanID{1, 2, 3, 4},
+		TraceFlags: trace.FlagsSampled,
+	})
+	ctx := trace.ContextWithSpanContext(context.Background(), spanCtx)
+	m.observeInvocation(ctx, "inari-ext-argocd", "argocd.sync", 25*time.Millisecond, &pluginv1.InvokeResponse{Result: []byte(`{"outcome":"applied"}`)}, nil)
 
 	rm := collectMetrics(t, reader)
 	metrics := metricsByName(rm)
@@ -98,6 +108,9 @@ func TestCanonicalMetricContract(t *testing.T) {
 	if dp.Count != 1 || dp.Sum <= 0 {
 		t.Errorf("duration count/sum = %d/%f, want 1/>0", dp.Count, dp.Sum)
 	}
+	if len(dp.Exemplars) != 0 {
+		t.Errorf("duration exemplars = %+v, want none with request-scoped trace/span identity", dp.Exemplars)
+	}
 	wantAttributes := map[string]string{
 		"extension": "inari-ext-argocd",
 		"action":    "argocd.sync",
@@ -124,6 +137,9 @@ func TestCanonicalMetricContract(t *testing.T) {
 	}
 	if len(sum.DataPoints) != 1 || sum.DataPoints[0].Value != 1 {
 		t.Fatalf("count points = %+v, want one value of 1", sum.DataPoints)
+	}
+	if len(sum.DataPoints[0].Exemplars) != 0 {
+		t.Errorf("count exemplars = %+v, want none with request-scoped trace/span identity", sum.DataPoints[0].Exemplars)
 	}
 	if got := attributeMap(sum.DataPoints[0].Attributes); !reflect.DeepEqual(got, wantAttributes) {
 		t.Errorf("count attributes = %v, want %v", got, wantAttributes)
