@@ -57,7 +57,8 @@ type Metrics struct {
 	prometheusAddr string
 	logger         *slog.Logger
 
-	shutdownOnce sync.Once
+	shutdownMu   sync.Mutex
+	shutdownDone chan struct{}
 	shutdownErr  error
 }
 
@@ -266,25 +267,43 @@ func (m *Metrics) PrometheusAddr() string {
 	return m.prometheusAddr
 }
 
-// Shutdown releases extension-owned telemetry resources.
+// Shutdown releases extension-owned telemetry resources. Concurrent callers
+// wait for the same shutdown but each honors its own context deadline.
 func (m *Metrics) Shutdown(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
-	m.shutdownOnce.Do(func() {
-		var errs []error
-		if m.server != nil {
-			if err := m.server.Shutdown(ctx); err != nil {
-				errs = append(errs, err)
-			}
+	m.shutdownMu.Lock()
+	if m.shutdownDone != nil {
+		done := m.shutdownDone
+		m.shutdownMu.Unlock()
+		select {
+		case <-done:
+			return m.shutdownErr
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		if m.provider != nil {
-			if err := m.provider.Shutdown(ctx); err != nil {
-				errs = append(errs, err)
-			}
+	}
+	m.shutdownDone = make(chan struct{})
+	done := m.shutdownDone
+	m.shutdownMu.Unlock()
+
+	var errs []error
+	if m.server != nil {
+		if err := m.server.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
 		}
-		m.shutdownErr = errors.Join(errs...)
-	})
+	}
+	if m.provider != nil {
+		if err := m.provider.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	m.shutdownMu.Lock()
+	m.shutdownErr = errors.Join(errs...)
+	close(done)
+	m.shutdownMu.Unlock()
 	return m.shutdownErr
 }
 

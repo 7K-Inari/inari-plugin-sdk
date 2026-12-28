@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -238,6 +240,67 @@ func TestMetricsOTLPExporterFlushesToEphemeralReceiverOnShutdown(t *testing.T) {
 	}
 	if requests.Load() == 0 {
 		t.Fatal("ephemeral OTLP receiver received no export")
+	}
+}
+
+func TestMetricsConcurrentShutdownHonorsCallerDeadline(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	releaseExporter := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseExporter()
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enteredOnce.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	cfg := testMetricsConfig()
+	cfg.OTLPEndpoint = receiver.URL
+	cfg.OTLPExportInterval = time.Hour
+	m, err := NewMetrics(cfg)
+	if err != nil {
+		t.Fatalf("NewMetrics: %v", err)
+	}
+	invokeWithMetricsDeadline(t, m)
+
+	firstResult := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		firstResult <- m.Shutdown(ctx)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first shutdown did not reach the receiver")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	started := time.Now()
+	secondErr := m.Shutdown(ctx)
+	elapsed := time.Since(started)
+	cancel()
+	if elapsed > 100*time.Millisecond {
+		t.Errorf("second concurrent shutdown took %s with a 20ms deadline", elapsed)
+	}
+	if !errors.Is(secondErr, context.DeadlineExceeded) {
+		t.Errorf("second concurrent shutdown error = %v, want its deadline", secondErr)
+	}
+
+	releaseExporter()
+	select {
+	case err := <-firstResult:
+		if err != nil {
+			t.Errorf("first shutdown after receiver release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first shutdown did not finish after receiver release")
 	}
 }
 

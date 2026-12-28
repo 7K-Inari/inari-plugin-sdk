@@ -83,7 +83,7 @@ The SDK does not discover or provision a collector and does not automatically in
 
 ### Shutdown
 
-`Metrics.Shutdown(ctx)` stops the private listener and flushes/closes metric readers. It is idempotent and honors the supplied deadline. `Plugin.Serve` shuts attached metrics down on cancellation or return with a five-second bound. Dial-mode servers must call `Shutdown` from their own bounded lifecycle:
+`Metrics.Shutdown(ctx)` stops the private listener and flushes/closes metric readers. It is idempotent; concurrent callers share one shutdown while each honors its own deadline. `Plugin.Serve` shuts attached metrics down on cancellation or return with a five-second bound. Dial-mode servers must call `Shutdown` from their own bounded lifecycle:
 
 ```go
 defer func() {
