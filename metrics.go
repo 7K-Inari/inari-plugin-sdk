@@ -2,14 +2,20 @@ package pluginsdk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"sync"
 	"time"
 
 	pluginv1 "github.com/7K-Inari/inari-api/gen/go/inari/plugin/v1"
+	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
+	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -36,9 +42,12 @@ type MetricsConfig struct {
 
 // Metrics owns the instruments and optional readers for one plugin.
 type Metrics struct {
-	duration    metric.Float64Histogram
-	invocations metric.Int64Counter
-	provider    *sdkmetric.MeterProvider
+	duration       metric.Float64Histogram
+	invocations    metric.Int64Counter
+	provider       *sdkmetric.MeterProvider
+	server         *http.Server
+	prometheusAddr string
+	logger         *slog.Logger
 
 	shutdownOnce sync.Once
 	shutdownErr  error
@@ -50,21 +59,71 @@ func NewMetrics(cfg MetricsConfig) (*Metrics, error) {
 }
 
 func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics, error) {
-	if reader == nil {
+	if reader != nil {
+		return newMetricsWithReaders(cfg, []sdkmetric.Reader{reader})
+	}
+	if cfg.PrometheusAddr == "" && cfg.OTLPEndpoint == "" {
 		return &Metrics{}, nil
 	}
+	var setupErrors []error
+	var readers []sdkmetric.Reader
+	var registry *promclient.Registry
+	if cfg.PrometheusAddr != "" {
+		registry = promclient.NewRegistry()
+		exporter, err := otelprom.New(
+			otelprom.WithRegisterer(registry),
+			otelprom.WithResourceAsConstantLabels(attribute.NewAllowKeysFilter(
+				"service.name", "service.version", "service.instance.id", "deployment.environment.name",
+			)),
+			otelprom.WithoutScopeInfo(),
+			otelprom.WithoutTargetInfo(),
+		)
+		if err != nil {
+			setupErrors = append(setupErrors, fmt.Errorf("metrics: prometheus exporter: %w", err))
+			registry = nil
+		} else {
+			readers = append(readers, exporter)
+		}
+	}
+	if cfg.OTLPEndpoint != "" {
+		setupErrors = append(setupErrors, fmt.Errorf("metrics: OTLP exporter is not initialized"))
+	}
+	if len(readers) == 0 {
+		return &Metrics{}, errors.Join(setupErrors...)
+	}
+	m, err := newMetricsWithReaders(cfg, readers)
+	if err != nil {
+		return &Metrics{}, err
+	}
+	if cfg.Logger != nil {
+		m.logger = cfg.Logger
+	} else {
+		m.logger = slog.Default()
+	}
+	if registry != nil {
+		if err := m.startPrometheus(cfg.PrometheusAddr, registry); err != nil {
+			setupErrors = append(setupErrors, err)
+		}
+	}
+	return m, errors.Join(setupErrors...)
+}
+
+func newMetricsWithReaders(cfg MetricsConfig, readers []sdkmetric.Reader) (*Metrics, error) {
 	res, err := resourceForMetrics(cfg)
 	if err != nil {
 		return &Metrics{}, err
 	}
-	provider := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(reader),
+	opts := []sdkmetric.Option{
 		sdkmetric.WithResource(res),
 		sdkmetric.WithView(sdkmetric.NewView(
 			sdkmetric.Instrument{Name: extensionInvocationDurationName},
 			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: extensionInvocationBuckets}},
 		)),
-	)
+	}
+	for _, reader := range readers {
+		opts = append(opts, sdkmetric.WithReader(reader))
+	}
+	provider := sdkmetric.NewMeterProvider(opts...)
 	meter := provider.Meter("github.com/7K-Inari/inari-plugin-sdk")
 	m := &Metrics{provider: provider}
 	m.duration, err = meter.Float64Histogram(
@@ -86,6 +145,23 @@ func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics,
 		return &Metrics{}, fmt.Errorf("metrics: invocations instrument: %w", err)
 	}
 	return m, nil
+}
+
+func (m *Metrics) startPrometheus(addr string, registry *promclient.Registry) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("metrics: listen on %s: %w", addr, err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	m.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	m.prometheusAddr = listener.Addr().String()
+	go func() {
+		if err := m.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			m.logger.Error("extension metrics listener stopped", "error", err)
+		}
+	}()
+	return nil
 }
 
 func resourceForMetrics(cfg MetricsConfig) (*resource.Resource, error) {
@@ -119,7 +195,12 @@ func resourceForMetrics(cfg MetricsConfig) (*resource.Resource, error) {
 }
 
 // PrometheusAddr returns the bound private Prometheus listener address, if enabled.
-func (m *Metrics) PrometheusAddr() string { return "" }
+func (m *Metrics) PrometheusAddr() string {
+	if m == nil {
+		return ""
+	}
+	return m.prometheusAddr
+}
 
 // Shutdown releases extension-owned telemetry resources.
 func (m *Metrics) Shutdown(ctx context.Context) error {
@@ -127,9 +208,18 @@ func (m *Metrics) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	m.shutdownOnce.Do(func() {
-		if m.provider != nil {
-			m.shutdownErr = m.provider.Shutdown(ctx)
+		var errs []error
+		if m.server != nil {
+			if err := m.server.Shutdown(ctx); err != nil {
+				errs = append(errs, err)
+			}
 		}
+		if m.provider != nil {
+			if err := m.provider.Shutdown(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		m.shutdownErr = errors.Join(errs...)
 	})
 	return m.shutdownErr
 }
