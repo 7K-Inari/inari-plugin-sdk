@@ -64,7 +64,7 @@ func scrapeBody(t *testing.T, client *http.Client, url string) (int, string) {
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read %s: %v", url, err)
@@ -177,7 +177,7 @@ func TestMetricsPrometheusLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /metrics: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST /metrics status = %d, want 405", resp.StatusCode)
 	}
@@ -308,7 +308,7 @@ func TestMetricsOTLPSetupFailurePreservesPrometheus(t *testing.T) {
 	if setupErr == nil {
 		t.Fatal("expected OTLP setup diagnostic")
 	}
-	defer m.Shutdown(context.Background())
+	defer func() { _ = m.Shutdown(context.Background()) }()
 	invokeWithMetricsDeadline(t, m)
 	addr := m.PrometheusAddr()
 	if addr == "" {
@@ -340,7 +340,7 @@ func TestMetricsListenerFailureDoesNotBlockInvoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer occupied.Close()
+	defer func() { _ = occupied.Close() }()
 	cfg := testMetricsConfig()
 	cfg.PrometheusAddr = occupied.Addr().String()
 	m, setupErr := NewMetrics(cfg)
