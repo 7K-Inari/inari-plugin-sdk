@@ -61,6 +61,7 @@ type Plugin struct {
 	info        Info
 	hooks       Hooks
 	health      HealthChecker
+	metrics     *Metrics
 	authMethods []AuthMethod
 	mu          sync.RWMutex
 	actions     map[string]Action
@@ -77,6 +78,12 @@ func WithHooks(h Hooks) Option {
 // WithHealthChecker attaches a health checker used by the HealthCheck RPC.
 func WithHealthChecker(h HealthChecker) Option {
 	return func(p *Plugin) { p.health = h }
+}
+
+// WithMetrics attaches extension-owned invocation telemetry. Nil preserves the
+// no-op default and does not install a process-global meter provider.
+func WithMetrics(m *Metrics) Option {
+	return func(p *Plugin) { p.metrics = m }
 }
 
 // WithAuthMethods declares the downstream authentication methods the plugin

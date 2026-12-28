@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"context"
+	"time"
 
 	extensionv1 "github.com/7K-Inari/inari-api/contract/extension/v1"
 	pluginv1 "github.com/7K-Inari/inari-api/gen/go/inari/plugin/v1"
@@ -55,7 +56,12 @@ func (s *grpcService) GetCapabilities(_ context.Context, _ *pluginv1.GetCapabili
 	return &pluginv1.GetCapabilitiesResponse{Actions: out}, nil
 }
 
-func (s *grpcService) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
+func (s *grpcService) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (invokeResp *pluginv1.InvokeResponse, invokeErr error) {
+	started := time.Now()
+	defer func() {
+		s.p.metrics.observeInvocation(ctx, s.p.info.Name, req.GetAction(), time.Since(started), invokeResp, invokeErr)
+	}()
+
 	ac := AuthContextFromProto(req.GetAuthContext())
 	if err := ac.Validate(); err != nil {
 		return &pluginv1.InvokeResponse{Error: ProtoError(err)}, nil
