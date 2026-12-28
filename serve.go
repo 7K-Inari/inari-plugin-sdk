@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	pluginv1 "github.com/7K-Inari/inari-api/gen/go/inari/plugin/v1"
 	"github.com/hashicorp/go-plugin"
@@ -42,6 +43,15 @@ func ClientPluginSet() plugin.PluginSet {
 	return plugin.PluginSet{PluginName: &grpcPlugin{}}
 }
 
+func shutdownPluginMetrics(p *Plugin) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = p.metrics.Shutdown(ctx)
+}
+
 // Serve runs the plugin as a go-plugin subprocess: handshake (magic cookie +
 // protocol version), gRPC serving of the inari.plugin.v1 contract, lifecycle
 // hooks, and graceful shutdown on SIGTERM/SIGINT. It blocks until the host
@@ -54,6 +64,7 @@ func (p *Plugin) Serve(ctx context.Context) error {
 	if err := InitPlugin(ctx, p); err != nil {
 		return fmt.Errorf("plugin init: %w", err)
 	}
+	defer shutdownPluginMetrics(p)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	done := make(chan struct{})
@@ -62,6 +73,7 @@ func (p *Plugin) Serve(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			_ = ShutdownPlugin(context.Background(), p)
+			shutdownPluginMetrics(p)
 		case <-done:
 		}
 	}()

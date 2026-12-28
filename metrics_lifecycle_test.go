@@ -203,6 +203,138 @@ func TestMetricsPrometheusLifecycle(t *testing.T) {
 	}
 }
 
+func TestMetricsOTLPExporterFlushesToEphemeralReceiverOnShutdown(t *testing.T) {
+	var requests atomic.Int64
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/metrics" {
+			t.Errorf("OTLP path = %q, want /v1/metrics", r.URL.Path)
+		}
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+	cfg := testMetricsConfig()
+	cfg.OTLPEndpoint = receiver.URL
+	cfg.OTLPExportInterval = time.Hour
+	m, err := NewMetrics(cfg)
+	if err != nil {
+		t.Fatalf("NewMetrics: %v", err)
+	}
+	invokeWithMetricsDeadline(t, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown flush: %v", err)
+	}
+	if requests.Load() == 0 {
+		t.Fatal("ephemeral OTLP receiver received no export")
+	}
+}
+
+func TestMetricsOTLPErrorsFailOpen(t *testing.T) {
+	t.Run("invalid endpoint", func(t *testing.T) {
+		cfg := testMetricsConfig()
+		cfg.OTLPEndpoint = "://invalid-endpoint"
+		m, setupErr := NewMetrics(cfg)
+		if setupErr == nil {
+			t.Fatal("expected invalid endpoint diagnostic")
+		}
+		invokeWithMetricsDeadline(t, m)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = m.Shutdown(ctx)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		delay      time.Duration
+		closeFirst bool
+	}{
+		{name: "HTTP failure", status: http.StatusServiceUnavailable},
+		{name: "slow receiver", status: http.StatusOK, delay: 500 * time.Millisecond},
+		{name: "closed receiver", closeFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				if tc.delay > 0 {
+					time.Sleep(tc.delay)
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+			}))
+			cfg := testMetricsConfig()
+			cfg.OTLPEndpoint = receiver.URL
+			cfg.OTLPExportInterval = 10 * time.Millisecond
+			if tc.closeFirst {
+				receiver.Close()
+			} else {
+				defer receiver.Close()
+			}
+			m, setupErr := NewMetrics(cfg)
+			if setupErr != nil {
+				t.Fatalf("valid receiver configuration should initialize: %v", setupErr)
+			}
+			invokeWithMetricsDeadline(t, m)
+			if !tc.closeFirst {
+				deadline := time.Now().Add(2 * time.Second)
+				for requests.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if requests.Load() == 0 {
+					t.Fatal("receiver received no export attempt")
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			started := time.Now()
+			_ = m.Shutdown(ctx)
+			cancel()
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("shutdown took %s, want bounded completion", elapsed)
+			}
+		})
+	}
+}
+
+func TestMetricsOTLPSetupFailurePreservesPrometheus(t *testing.T) {
+	cfg := testMetricsConfig()
+	cfg.PrometheusAddr = "127.0.0.1:0"
+	cfg.OTLPEndpoint = "://invalid-endpoint"
+	m, setupErr := NewMetrics(cfg)
+	if setupErr == nil {
+		t.Fatal("expected OTLP setup diagnostic")
+	}
+	defer m.Shutdown(context.Background())
+	invokeWithMetricsDeadline(t, m)
+	addr := m.PrometheusAddr()
+	if addr == "" {
+		t.Fatal("Prometheus was disabled by OTLP setup failure")
+	}
+	status, body := scrapeBody(t, metricsHTTPClient(), "http://"+addr+"/metrics")
+	if status != http.StatusOK || !strings.Contains(body, "inari_extension_invocations_total") {
+		t.Fatalf("Prometheus status/body = %d/%q", status, body)
+	}
+}
+
+func TestMetricsInvalidResourceFailsOpen(t *testing.T) {
+	cfg := testMetricsConfig()
+	cfg.DeploymentEnvironment = "qa"
+	cfg.PrometheusAddr = "127.0.0.1:0"
+	m, setupErr := NewMetrics(cfg)
+	if setupErr == nil {
+		t.Fatal("expected invalid resource diagnostic")
+	}
+	if addr := m.PrometheusAddr(); addr != "" {
+		t.Fatalf("invalid resource opened listener %q", addr)
+	}
+	invokeWithMetricsDeadline(t, m)
+	_ = m.Shutdown(context.Background())
+}
+
 func TestMetricsListenerFailureDoesNotBlockInvoke(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

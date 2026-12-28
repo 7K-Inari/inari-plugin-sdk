@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	promclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -65,6 +67,9 @@ func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics,
 	if cfg.PrometheusAddr == "" && cfg.OTLPEndpoint == "" {
 		return &Metrics{}, nil
 	}
+	if _, err := resourceForMetrics(cfg); err != nil {
+		return &Metrics{}, err
+	}
 	var setupErrors []error
 	var readers []sdkmetric.Reader
 	var registry *promclient.Registry
@@ -86,7 +91,21 @@ func newMetricsWithReader(cfg MetricsConfig, reader sdkmetric.Reader) (*Metrics,
 		}
 	}
 	if cfg.OTLPEndpoint != "" {
-		setupErrors = append(setupErrors, fmt.Errorf("metrics: OTLP exporter is not initialized"))
+		endpoint, err := normalizeOTLPEndpoint(cfg.OTLPEndpoint)
+		if err != nil {
+			setupErrors = append(setupErrors, err)
+		} else {
+			exporter, err := otlpmetrichttp.New(context.Background(), otlpmetrichttp.WithEndpointURL(endpoint))
+			if err != nil {
+				setupErrors = append(setupErrors, fmt.Errorf("metrics: OTLP exporter: %w", err))
+			} else {
+				interval := cfg.OTLPExportInterval
+				if interval <= 0 {
+					interval = time.Minute
+				}
+				readers = append(readers, sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithInterval(interval)))
+			}
+		}
 	}
 	if len(readers) == 0 {
 		return &Metrics{}, errors.Join(setupErrors...)
@@ -162,6 +181,17 @@ func (m *Metrics) startPrometheus(addr string, registry *promclient.Registry) er
 		}
 	}()
 	return nil
+}
+
+func normalizeOTLPEndpoint(raw string) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("metrics: invalid OTLP endpoint")
+	}
+	if parsed.Path == "" || parsed.Path == "/" {
+		parsed.Path = "/v1/metrics"
+	}
+	return parsed.String(), nil
 }
 
 func resourceForMetrics(cfg MetricsConfig) (*resource.Resource, error) {
