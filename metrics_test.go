@@ -212,4 +212,8 @@ func TestInvocationOutcomeNormalization(t *testing.T) {
 	if result != "error" || code != "internal" {
 		t.Errorf("transport error outcome = %s/%s, want error/internal", result, code)
 	}
+	result, code = invocationOutcome(nil, nil)
+	if result != "error" || code != "internal" {
+		t.Errorf("unfinished invocation outcome = %s/%s, want error/internal", result, code)
+	}
 }

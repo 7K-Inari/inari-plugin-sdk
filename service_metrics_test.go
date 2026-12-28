@@ -157,6 +157,36 @@ func TestInvokeMetricsTerminalBoundaries(t *testing.T) {
 	}
 }
 
+func TestInvokeMetricsPanicPropagatesAndRecordsInternal(t *testing.T) {
+	m, reader := newManualMetrics(t, testMetricsConfig())
+	p := New(Info{Name: "inari-ext-argocd", Version: "1.2.3"}, WithMetrics(m))
+	if err := p.RegisterAction(Action{
+		Name: "argocd.sync",
+		Handler: func(context.Context, *Request) (*Response, error) {
+			panic("raw-panic-canary")
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != "raw-panic-canary" {
+				t.Fatalf("recovered panic = %v, want original value", recovered)
+			}
+		}()
+		_, _ = NewGRPCService(p).Invoke(context.Background(), metricInvokeRequest("argocd.sync"))
+	}()
+	metrics := metricsByName(collectMetrics(t, reader))
+	count := metrics[invocationCountMetric].Data.(metricdata.Sum[int64])
+	if len(count.DataPoints) != 1 {
+		t.Fatalf("panic count points = %+v, want one", count.DataPoints)
+	}
+	attrs := attributeMap(count.DataPoints[0].Attributes)
+	if attrs["result"] != "error" || attrs["code"] != "internal" {
+		t.Errorf("panic outcome = %v, want error/internal", attrs)
+	}
+}
+
 func TestInvokeMetricsConcurrent(t *testing.T) {
 	m, reader := newManualMetrics(t, testMetricsConfig())
 	p := New(Info{Name: "inari-ext-argocd", Version: "1.2.3"}, WithMetrics(m))

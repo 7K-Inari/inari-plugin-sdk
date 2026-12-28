@@ -271,7 +271,7 @@ func normalizeAction(value string) string {
 }
 
 func invocationOutcome(resp *pluginv1.InvokeResponse, invokeErr error) (string, string) {
-	if invokeErr != nil {
+	if invokeErr != nil || resp == nil {
 		return "error", "internal"
 	}
 	if pluginErr := resp.GetError(); pluginErr != nil {
