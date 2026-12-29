@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/7K-Inari/inari-plugin-sdk/compare/v1.2.1...v1.3.0) (2026-12-29)
+
+
+### Features
+
+* **metrics:** add extension invocation RED telemetry ([#66](https://github.com/7K-Inari/inari-plugin-sdk/issues/66)) ([d9c8ecf](https://github.com/7K-Inari/inari-plugin-sdk/commit/d9c8ecfe318f3df36f0b5cc236dc84639cb4529f))
+
 ## [1.2.1](https://github.com/7K-Inari/inari-plugin-sdk/compare/v1.2.0...v1.2.1) (2026-12-24)
 
 
